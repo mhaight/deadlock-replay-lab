@@ -113,7 +113,8 @@ async function openMatch(mid) {
   S.players = Object.fromEntries(m.players.map(p => [p.sid, p]));
   S.panelState = {}; S.round = null;
   m.match.me = meIn(m)?.sid || null;
-  document.documentElement.style.setProperty("--enh-arrow", G.enhanced_arrow ? `url(${G.enhanced_arrow})` : "none");
+  // a url() inside a CSS variable resolves against the stylesheet that uses it (css/), so pass an absolute URL
+  document.documentElement.style.setProperty("--enh-arrow", G.enhanced_arrow ? `url("${new URL(G.enhanced_arrow, document.baseURI).href}")` : "none");
   const mine = S.players[m.match.me];
   document.documentElement.style.setProperty("--team-me", mine ? teamColor(mine.team) : css("--brass"));
   S.focus = m.match.me || m.players[0].sid;
@@ -1238,9 +1239,9 @@ function aboutBody() {
   <p><b>Where the numbers come from</b></p>
   <ul>
     <li><b>Exact, every tick:</b> net worth, levels, kills, last hits, healing counters, health, items (including when an item was enhanced), and every damage hit with its attacker, ability or item, type and barrier absorbed.</li>
-    <li><b>Exact, about every 3 minutes:</b> Valve's own post-match tables stored inside the replay. These cover mitigation by type and by the attacker's ability or item, healing by source, healing prevented by anti-heal items, and crowd control.</li>
+    <li><b>Exact, about every 3 minutes:</b> Valve's own post-match tables stored inside the replay. These cover mitigation by type and by the attacker's ability or item, healing by source, healing prevented by anti-heal items, and crowd control. Each 3-minute window is lined up with the replay using the game's own clock, so its edges are exact. As a check, Valve's damage table in the same post-match data matches the replay's hits to within about 1% in each window.</li>
     <li><b>Exact, every hit:</b> shot distance (from the shooter's position to where the hit landed) and how much damage falloff took (each hit records its falloff multiplier).</li>
-    <li><b>Measured, every hit:</b> how much each hit was mitigated. The replay records each hit's damage before the target's resists and what actually landed, so the difference is placed hit by hit inside Valve's totals for that attacker, ability and interval.</li>
+    <li><b>Measured, every hit:</b> how much each hit was mitigated. The replay records each hit's damage before the target's resists and what actually landed. That difference decides where Valve's total for each attacker, ability and window goes within the window. Headshots and damage over time are matched to Valve's separate entries for them. Valve's own per-hit count runs higher than the replay's difference when the target has damage amplification on it, so the totals always come from Valve.</li>
     <li><b>Estimated:</b> which of the target's items or buffs provided the resist. Valve doesn't record this, so it is split by each source's listed resist (hero base, owned items, active buffs such as Fury Trance or Discord). Resist the model can't name shows as unattributed.</li>
   </ul>
   <p>Charts marked <span class="badge">10 s timing estimated</span> use Valve's totals, which are exact for each reporting interval. They are split into 10-second points in proportion to the matching hits, debuff uptime or observed healing in each window. Totals are right; timing inside an interval is the best estimate the replay allows.</p>

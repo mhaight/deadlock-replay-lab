@@ -38,6 +38,7 @@ export async function extractReplay(stream, { size, gamedata, onProgress, signal
     tickRate: 64, endTick: 0, matchId: null, gameMode: null, winner: null, pausedTicks: 0,
     players: [], samples: { ticks: [] }, health: {}, healPerSec: {}, damage: [], kills: [], rounds: [],
     items: [], modifiers: [], postMatch: null, gameOverTick: null, purchases: [],
+    clock: [], // game-rules clock/state changes: [tick, field, value] (Valve's post-match clock is built from these)
   };
   const P = new Map();          // sid -> player record
   const pawnIdx = new Map();    // pawn entity index -> sid
@@ -110,6 +111,9 @@ export async function extractReplay(stream, { size, gamedata, onProgress, signal
         crit: d.critDamage || 0,
         hp: d.victimHealthNew,
         dist,
+        st: d.serverTick ?? null,
+        sec: d.isSecondaryStat ? 1 : 0, // Valve books these under a sub-source (X_dot, X_bloodspill...)
+        hg: d.hitgroupId ?? -1,
       });
     } else if (mp.is(MT.CITADEL_USER_MESSAGE_HERO_KILLED)) {
       const d = mp.data;
@@ -171,9 +175,21 @@ export async function extractReplay(stream, { size, gamedata, onProgress, signal
     if (curTick != null && curTick >= 0) onTickEnd(curTick);
     curTick = dp.tick;
   });
+  const CLOCK = { gameStart: 'm_pGameRules.m_flGameStartTime', paused: 'm_pGameRules.m_bGamePaused', pausedTicks: 'm_pGameRules.m_nTotalPausedTicks',
+    state: 'm_pGameRules.m_eGameState', sbState: 'm_pGameRules.m_tStreetBrawl.m_eStreetBrawlState',
+    sbStateStart: 'm_pGameRules.m_tStreetBrawl.m_flStreetBrawlStateStartTime', sbNonCombat: 'm_pGameRules.m_tStreetBrawl.m_flStreetBrawlTotalNonCombatTime',
+    stateStart: 'm_pGameRules.m_flGameStateStartTime' };
+  const clockLast = {};
+  let grEnt = null;
   function onTickEnd(t) {
     lastTick = t;
     const demo = parser.getDemo();
+    grEnt ||= demo.getEntitiesByClassName('CCitadelGameRulesProxy')[0] || null;
+    if (grEnt) for (const [k, f] of Object.entries(CLOCK)) {
+      if (!grEnt.hasField(f)) continue;
+      const v = grEnt.getField(f);
+      if (v !== clockLast[k]) { clockLast[k] = v; raw.clock.push([t, k, typeof v === 'bigint' ? Number(v) : v]); }
+    }
     const doSample = t >= nextSample;
     if (doSample || P.size === 0) refreshPlayers(demo);
     const doHealth = t >= nextHealth;

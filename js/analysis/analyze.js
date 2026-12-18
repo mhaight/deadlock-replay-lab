@@ -44,7 +44,7 @@ function binMap(nb) {
  * @param {object} G    data/gamedata.json
  * @param {(stage:string)=>void} [onStage]
  */
-export function analyzeMatch(raw, pm, G, onStage = () => {}) {
+export function analyzeMatch(raw, pm, G, onStage = () => {}, debug = null) {
   const tr = raw.tickRate || 64;
   const endTick = raw.endTick;
   const endS = endTick / tr;
@@ -63,8 +63,24 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}) {
   const bounds = samples.map(Number);
   const boundSrc = [];
   const sampleSecIndex = new Map(raw.samples.ticks.map((t, i) => [Math.round(t / tr), i]));
+  // Valve's post-match clock, checked against its per-hit damage table on 9 local replays (Street Brawl and 6v6):
+  // valve seconds = server game time - game start - 3 s. Server tick = replay tick + a constant offset (read from
+  // each damage message); paused time is taken out. Older saved data without the clock uses damage counters.
+  const clockRows = raw.clock || [];
+  const tickOffs = raw.damage.filter(d => d.st != null).map(d => d.st - d.tick).sort((a, b) => a - b);
+  const gameStart = clockRows.filter(c => c[1] === 'gameStart').pop()?.[2];
+  const pauses = []; { let p0 = null; for (const [t, k, v] of clockRows) if (k === 'paused') { if (v && p0 == null) p0 = t; else if (!v && p0 != null) { pauses.push([p0, t]); p0 = null; } } if (p0 != null) pauses.push([p0, Infinity]); }
+  const pausedBefore = t => sum(pauses.map(([a, b]) => Math.max(0, Math.min(t, b) - a)));
+  const hasClock = tickOffs.length > 0 && gameStart != null;
+  const tickOff = hasClock ? tickOffs[tickOffs.length >> 1] : 0;
+  const valveSecOfTick = t => (t + tickOff - pausedBefore(t)) / tr - gameStart - 3;
+  const tickOfValveSec = v => { let lo = 0, hi = endTick + tr * 60; for (let i = 0; i < 40; i++) { const m = (lo + hi) / 2; if (valveSecOfTick(m) < v) lo = m; else hi = m; } return hi; };
+  // Street Brawl: Valve's tables leave out the buy phase and the few seconds after a round is decided.
+  const sbStates = clockRows.filter(c => c[1] === 'sbState');
+  const inCombat = t => { if (!sb || !sbStates.length) return true; let s = null; for (const c of sbStates) { if (c[0] <= t) s = c[2]; else break; } return s == null || s === 3; };
   for (let i = 0; i < samples.length; i++) {
     if (i === samples.length - 1) { bounds[i] = Math.max(i ? bounds[i - 1] : 0, endS); boundSrc.push('end'); continue; }
+    if (hasClock) { bounds[i] = Math.max(i ? bounds[i - 1] : 0, Math.min(endS, tickOfValveSec(samples[i]) / tr)); boundSrc.push('game clock'); continue; }
     const rows = (pm.snapshots || []).filter(r => r.snapshot_time_s === samples[i]);
     const firsts = [];
     for (const r of rows) {
@@ -189,7 +205,54 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}) {
     }
     let keep = 1; for (const v of Object.values(pos)) keep *= 1 - Math.min(0.95, v / 100);
     const r = Math.max(-1, Math.min(0.95, (1 - keep) + red / 100));
-    return { r, parts: pos };
+    return { r, parts: pos, red };
+  }
+  if (debug) debug.resistAt = resistAt;
+
+  // -------------------------------------------------- Valve's source key for each hit
+  // Valve books headshots (X_crit) and secondary parts such as damage over time (X_dot,
+  // ability_blood_bomb_bloodspill) as sources of their own. Each hit says whether it was a crit and whether
+  // it is a secondary part, which matches Valve's damage table cell by cell (about 1% per interval).
+  const valveSrcs = new Set(sdm.map(r => r.source_name));
+  const subsOf = new Map();
+  for (const s of valveSrcs) for (const b of valveSrcs) if (s !== b && s.startsWith(b + '_')) (subsOf.get(b) || subsOf.set(b, []).get(b)).push(s);
+  const vKeyOf = d => {
+    const s = d.src, subs = subsOf.get(s);
+    if (d.sec && subs) { const o = subs.filter(x => !x.endsWith('_crit')); if (o.includes(s + '_dot')) return s + '_dot'; if (o.length === 1) return o[0]; }
+    if (d.crit > 0 && valveSrcs.has(s + '_crit')) return s + '_crit';
+    if (!valveSrcs.has(s) && valveSrcs.has(s + '_crit')) return s + '_crit';
+    return s;
+  };
+  const vKeys = raw.damage.map(vKeyOf);
+  { // a secondary part Valve names differently (storm cloud strikes -> citadel_ability_gigawatt_lightning_strike):
+    // when the attacker has exactly one Valve source with no hits, it is that one
+    const hitSrc = new Map(), orphan = new Map();
+    raw.damage.forEach((d, i) => { if (d.att) (hitSrc.get(d.att) || hitSrc.set(d.att, new Set()).get(d.att)).add(vKeys[i]); });
+    for (const r of sdm) {
+      if (r.stat_type !== 'damage' || r.is_category || !r.dealer_steam_id || !r.damage) continue;
+      const a = String(r.dealer_steam_id);
+      if (!hitSrc.get(a)?.has(r.source_name) && !subsOf.has(r.source_name)) (orphan.get(a) || orphan.set(a, new Set()).get(a)).add(r.source_name);
+    }
+    raw.damage.forEach((d, i) => {
+      if (!d.sec || !d.att || vKeys[i] !== d.src) return;
+      const o = orphan.get(d.att); if (o?.size === 1) vKeys[i] = [...o][0];
+    });
+  }
+  const vKeyBase = new Map(); raw.damage.forEach((d, i) => { if (vKeys[i] !== d.src) vKeyBase.set(vKeys[i], d.src); });
+  const baseOfVKey = k => vKeyBase.get(k) || k.replace(/_(crit|dot)$/, '');
+  // Valve categories named after an ability (ability_ratking_ratarmor...): hits while that ability is up on the victim
+  const abilityCats = new Set(sdm.filter(r => r.stat_type === 'unknown_7' && !r.source_name.startsWith('Citadel_Graph_')).map(r => r.source_name));
+  const DR_HINT = /damage_reduction/i; // e.g. modifier_citadel_silence_proc_tech_damage_reduction
+  const IA_HINT = /parry|riposte|spellbreaker|warp_stone/i;
+  function reductionCatAt(vic, tick) {
+    for (const m of modsOn.get(vic) || []) {
+      if (m.t0 > tick) break;
+      if (m.t1 < tick) continue;
+      if (m.ab && abilityCats.has(m.ab)) return [m.ab, m.ab];
+      if (DR_HINT.test(m.mod || '')) return ['Damage reduction', m.ab || m.mod];
+      if (m.c === vic && IA_HINT.test((m.mod || '') + ' ' + (m.ab || ''))) return ['Items & abilities', m.ab || m.mod];
+    }
+    return null;
   }
 
   // -------------------------------------------------- damage events
@@ -198,8 +261,8 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}) {
   const dealtHits = {}, takenHits = {}, dealtHitsB = {}, takenHitsB = {};
   const nest2 = (obj, a, b) => ((obj[a] ||= {})[b] ||= zeros(nb));
   const mitRows = []; // {mitigator, attacker, src, iv, bin, cat, w, item, dtype}
-  for (const d of raw.damage) {
-    if (d.tick > endTick) continue;
+  raw.damage.forEach((d, di) => {
+    if (d.tick > endTick) return;
     const sec = d.tick / tr, b = bOf(sec);
     const att = pkey(d.att), vic = d.vic; // vic null = non-hero
     const typ = TYPE_NAME[d.ctype] || 'Other';
@@ -211,32 +274,45 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}) {
       used.add(src);
     } else if (att !== NPC && !vic) {
       nest2(dealtNonhero, att, typ)[b] += dmg;
+      // Valve also reports what troopers, bosses and objectives mitigated of a hero's damage
+      if (inCombat(d.tick)) {
+        const iv = ivOf(sec), post = dmg + d.abs, measured = Math.max(0, d.pre - dmg - d.abs);
+        const w = measured + 0.02 * post;
+        if (w > 0) mitRows.push({ mitigator: NPC, attacker: att, src: vKeys[di], iv, bin: b, cat: CAT[d.ctype] || 'Other', w, item: 'unattributed', dtype: typ });
+        if (d.abs > 0) mitRows.push({ mitigator: NPC, attacker: att, src: vKeys[di], iv, bin: b, cat: 'Barrier', w: d.abs, item: 'unattributed', dtype: typ });
+      }
     }
     if (vic && att !== vic) {
       nest2(takenType, vic, typ)[b] += dmg; nest2(takenFrom, vic, att)[b] += dmg; nest2(takenSrc, vic, `${att}|${src}`)[b] += dmg;
       if (counts) { const k = `${att}|${src}`; ((takenHits[vic] ||= {})[k] = (takenHits[vic][k] || 0) + 1); nest2(takenHitsB, vic, k)[b] += 1; }
       used.add(src);
-      const iv = ivOf(sec), post = dmg + d.abs;
-      if (d.abs > 0) mitRows.push({ mitigator: vic, attacker: att, src, iv, bin: b, cat: 'Barrier', w: d.abs, item: barrierSrcAt(vic, d.tick), dtype: typ });
+      // Valve's tables skip Street Brawl's buy phase and the end of each round: those hits get no Valve share
+      if (!inCombat(d.tick)) return;
+      const iv = ivOf(sec), post = dmg + d.abs, vsrc = vKeys[di];
+      const row = (cat, w, item) => mitRows.push({ mitigator: vic, attacker: att, src: vsrc, iv, bin: b, cat, w, item, dtype: typ });
+      if (d.abs > 0) row('Barrier', d.abs, barrierSrcAt(vic, d.tick));
+      if (post === 0 && d.pre > 0) { row('Immunity', d.pre, immuneSrcAt(vic, d.tick)); return; }
       const kind = RES_KIND[d.ctype];
       if (kind) {
         const { r, parts } = resistAt(vic, kind, d.tick, d.hp);
-        // Weight = what this hit actually lost to the victim (pre - landed - barrier); it matches Valve per
-        // attacker on most hero hits. NPC hits also carry a trooper-vs-hero reduction Valve doesn't count, and
-        // amplified hits can land above pre, so those fall back to the resist model. A small landed share keeps
-        // every hit of a Valve cell eligible (validated: 8.5% category error vs a 6.8% interval-mapping floor).
+        // Weight = what this hit actually lost to the victim (pre - landed - barrier). Valve rounds each hit's
+        // mitigation down and also counts damage amplification on the victim, which pre leaves out, so its cells
+        // run higher than this; the weights only place Valve's exact cell totals in time. NPC hits also carry a
+        // trooper-vs-hero reduction Valve doesn't count, and amplified hits can land above pre, so those fall
+        // back to the resist model. A small landed share keeps every hit of a Valve cell eligible.
         const measured = Math.max(0, d.pre - dmg - d.abs);
         const modelled = r > 0 && post > 0 ? post * r / (1 - r) : 0;
         const m = (att !== NPC && measured > 0.5 ? measured : modelled) + 0.02 * post;
         if (m > 0) {
+          const red = reductionCatAt(vic, d.tick);
+          if (red) mitRows.push({ mitigator: vic, attacker: att, src: vsrc, iv, bin: b, cat: red[0], w: m, item: red[1], dtype: typ, extraCat: true });
           const tot = sum(Object.values(parts)) || 1;
           const entries = Object.entries(parts).length ? Object.entries(parts) : [['unattributed', 1]];
-          for (const [item, v] of entries) mitRows.push({ mitigator: vic, attacker: att, src, iv, bin: b, cat: CAT[d.ctype], w: m * v / tot, item, dtype: typ });
+          for (const [item, v] of entries) row(CAT[d.ctype], m * v / tot, item);
         }
       }
-      if (post === 0 && d.pre > 0) mitRows.push({ mitigator: vic, attacker: att, src, iv, bin: b, cat: 'Immunity', w: d.pre, item: immuneSrcAt(vic, d.tick), dtype: typ });
     }
-  }
+  });
 
   // -------------------------------------------------- Valve tables + calibration
   onStage('calibrate');
@@ -292,7 +368,7 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}) {
   vType.forEach(r => { if (r.item) used.add(r.item); });
   const mitByTypeItem = spread(vType, mitRows, ['mitigator', 'attacker', 'cat'], ['mitigator', 'attacker', 'cat', 'item'], 'mitigation_by_type', { weightBins: wTaken, coarseKeys: ['mitigator', 'attacker'], by: 'cat' });
   const evSrcMap = new Map();
-  for (const e of mitRows) { const k = [e.mitigator, e.attacker, e.src, e.iv, e.bin].join('\u0001'); const x = evSrcMap.get(k); if (x) x.w += e.w; else evSrcMap.set(k, { mitigator: e.mitigator, attacker: e.attacker, src: e.src, iv: e.iv, bin: e.bin, w: e.w }); }
+  for (const e of mitRows) { if (e.extraCat) continue; const k = [e.mitigator, e.attacker, e.src, e.iv, e.bin].join('\u0001'); const x = evSrcMap.get(k); if (x) x.w += e.w; else evSrcMap.set(k, { mitigator: e.mitigator, attacker: e.attacker, src: e.src, disp: baseOfVKey(e.src), iv: e.iv, bin: e.bin, w: e.w }); }
   // Valve lists some damage-over-time parts as their own source (X_dot, ability_blood_bomb_bloodspill) where the
   // replay labels the ticks with the parent ability: match those rows to the parent's hits.
   const evSrcKeys = new Set([...evSrcMap.values()].map(e => [e.mitigator, e.attacker, e.src, e.iv].join('\u0001')));
@@ -301,9 +377,11 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}) {
     while (!evSrcKeys.has([r.mitigator, r.attacker, s, r.iv].join('\u0001')) && s.lastIndexOf('_') > 0) s = s.slice(0, s.lastIndexOf('_'));
     return evSrcKeys.has([r.mitigator, r.attacker, s, r.iv].join('\u0001')) ? s : r.src;
   };
-  const vSrc = valve('mitigated', 'mitigator', 'attacker').map(r => { const x = { ...r, src: r.src.replace(/_crit$/, '') }; x.src = parentSrc(x); return x; });
-  vSrc.forEach(r => used.add(r.src));
-  const mitBySrc = spread(vSrc, [...evSrcMap.values()], ['mitigator', 'attacker', 'src'], ['mitigator', 'attacker', 'src'], 'mitigation_by_attacker_source', { weightBins: wTaken, coarseKeys: ['mitigator', 'attacker'] });
+  // Valve keys match the hits' own keys (crit / secondary parts included); shown under the parent ability
+  const vSrc = valve('mitigated', 'mitigator', 'attacker').map(r => { const x = { ...r }; x.src = parentSrc(x); x.disp = baseOfVKey(x.src); return x; });
+  vSrc.forEach(r => used.add(r.disp));
+  if (debug) Object.assign(debug, { mitRows, vSrc, vType, evSrc: [...evSrcMap.values()] });
+  const mitBySrc = spread(vSrc, [...evSrcMap.values()], ['mitigator', 'attacker', 'src'], ['mitigator', 'attacker', 'disp'], 'mitigation_by_attacker_source', { weightBins: wTaken, coarseKeys: ['mitigator', 'attacker'] });
   const mitDtRaw = spread(vType, mitRows, ['mitigator', 'attacker', 'cat'], ['mitigator', 'attacker', 'cat', 'dtype'], 'mitigation_by_damage_type', { weightBins: wTaken, coarseKeys: ['mitigator', 'attacker'] });
   const mitDt = new Map();
   for (const [k, arr] of mitDtRaw) {
