@@ -11,7 +11,12 @@ const MIT_TYPES = {
   Citadel_Graph_Mitigation_MeleeResist: 'Melee resist',
   Citadel_Graph_Mitigation_Barrier: 'Barrier',
   Citadel_Graph_Mitigation_Immunity: 'Immunity',
+  Citadel_Graph_Mitigation_DamageReduction: 'Damage reduction',
+  Citadel_Graph_Mitigation_ItemsAndAbilities: 'Items & abilities',
 };
+// Valve also reports some abilities as their own mitigation category (e.g. ability_ratking_ratarmor).
+// Those keep the ability's key as category and as the "item" that mitigated.
+const mitCatOf = src => MIT_TYPES[src] ?? (src.startsWith('Citadel_Graph_Mitigation_') ? src.slice(25).replace(/([a-z])([A-Z])/g, '$1 $2') : src);
 const CC_TYPES = {
   Citadel_Graph_CrowdControl_Slow: 'Slow', Citadel_Graph_CrowdControl_Stun: 'Stun', Citadel_Graph_CrowdControl_Root: 'Root',
   Citadel_Graph_CrowdControl_Silence: 'Silence', Citadel_Graph_CrowdControl_Sleep: 'Sleep',
@@ -20,6 +25,8 @@ const RES_KIND = { 1: 'bullet', 2: 'spirit', 3: 'melee' };
 const CAT = { 1: 'Bullet resist', 2: 'Spirit resist', 3: 'Melee resist' };
 const CAT_DTYPE = { 'Bullet resist': 'Bullet', 'Spirit resist': 'Spirit', 'Melee resist': 'Melee' };
 const IMMUNE_HINT = /immun|invuln|metal_skin|unstoppable|untargetable|ethereal|fortress/i;
+// Self buffs that switch on an item/ability's conditional resist (validated hit by hit on local replays).
+const ACTIVE_RESIST_BUFF = /^modifier_(fury_trance|discord_aura|unstoppable|warden_riot_protocol_cast_delay)$/;
 
 const zeros = n => new Array(n).fill(0);
 const sum = a => a.reduce((x, y) => x + y, 0);
@@ -164,6 +171,15 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}) {
     for (const m of modsOn.get(vic) || []) {
       if (m.t0 > tick) break;
       if (m.t1 < tick) continue;
+      // an item's conditional resist while its own active buff is up (checked against per-hit damage:
+      // Fury Trance spirit hits land at 0.57x pre while active vs 0.79x around it; Discord 0.60x)
+      if (m.c === vic && m.ab && ACTIVE_RESIST_BUFF.test(m.mod || '')) {
+        for (const r of G.abilities[m.ab]?.resist || []) {
+          if (r.k !== kind || r.intrinsic || !(r.v > 0)) continue;
+          const v = sb && r.sb != null ? r.sb : r.v;
+          pos[m.ab] = Math.max(pos[m.ab] || 0, v);
+        }
+      }
       const mi = G.modifiers[String(m.modId)];
       if (!mi?.resist) continue;
       const cands = mi.resist.filter(r => r.k === kind);
@@ -205,8 +221,14 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}) {
       const kind = RES_KIND[d.ctype];
       if (kind) {
         const { r, parts } = resistAt(vic, kind, d.tick, d.hp);
-        if (r > 0 && post > 0) {
-          const m = post * r / (1 - r);
+        // Weight = what this hit actually lost to the victim (pre - landed - barrier); it matches Valve per
+        // attacker on most hero hits. NPC hits also carry a trooper-vs-hero reduction Valve doesn't count, and
+        // amplified hits can land above pre, so those fall back to the resist model. A small landed share keeps
+        // every hit of a Valve cell eligible (validated: 8.5% category error vs a 6.8% interval-mapping floor).
+        const measured = Math.max(0, d.pre - dmg - d.abs);
+        const modelled = r > 0 && post > 0 ? post * r / (1 - r) : 0;
+        const m = (att !== NPC && measured > 0.5 ? measured : modelled) + 0.02 * post;
+        if (m > 0) {
           const tot = sum(Object.values(parts)) || 1;
           const entries = Object.entries(parts).length ? Object.entries(parts) : [['unattributed', 1]];
           for (const [item, v] of entries) mitRows.push({ mitigator: vic, attacker: att, src, iv, bin: b, cat: CAT[d.ctype], w: m * v / tot, item, dtype: typ });
@@ -261,12 +283,26 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}) {
     if (r.mitigator === NPC) { const per = dealtNonhero[r.attacker]; if (per) { const t = zeros(nb); for (const a of Object.values(per)) a.forEach((v, i) => t[i] += v); return t; } }
     return takenW[r.mitigator];
   };
-  const vType = valve('unknown_7', 'mitigator', 'attacker', MIT_TYPES).map(r => ({ ...r, cat: r.src }));
+  // every Valve mitigation category, including ones the replay can't place per hit (damage reduction,
+  // items & abilities, ability-named rows); those spread over the pair's mitigated hits
+  const vType = valve('unknown_7', 'mitigator', 'attacker').map(r => {
+    const cat = mitCatOf(r.src);
+    return { ...r, cat, ...(cat === r.src ? { item: r.src } : {}) };
+  });
+  vType.forEach(r => { if (r.item) used.add(r.item); });
   const mitByTypeItem = spread(vType, mitRows, ['mitigator', 'attacker', 'cat'], ['mitigator', 'attacker', 'cat', 'item'], 'mitigation_by_type', { weightBins: wTaken, coarseKeys: ['mitigator', 'attacker'], by: 'cat' });
-  const vSrc = valve('mitigated', 'mitigator', 'attacker').map(r => ({ ...r, src: r.src.replace(/_crit$/, '') }));
-  vSrc.forEach(r => used.add(r.src));
   const evSrcMap = new Map();
   for (const e of mitRows) { const k = [e.mitigator, e.attacker, e.src, e.iv, e.bin].join('\u0001'); const x = evSrcMap.get(k); if (x) x.w += e.w; else evSrcMap.set(k, { mitigator: e.mitigator, attacker: e.attacker, src: e.src, iv: e.iv, bin: e.bin, w: e.w }); }
+  // Valve lists some damage-over-time parts as their own source (X_dot, ability_blood_bomb_bloodspill) where the
+  // replay labels the ticks with the parent ability: match those rows to the parent's hits.
+  const evSrcKeys = new Set([...evSrcMap.values()].map(e => [e.mitigator, e.attacker, e.src, e.iv].join('\u0001')));
+  const parentSrc = r => {
+    let s = r.src;
+    while (!evSrcKeys.has([r.mitigator, r.attacker, s, r.iv].join('\u0001')) && s.lastIndexOf('_') > 0) s = s.slice(0, s.lastIndexOf('_'));
+    return evSrcKeys.has([r.mitigator, r.attacker, s, r.iv].join('\u0001')) ? s : r.src;
+  };
+  const vSrc = valve('mitigated', 'mitigator', 'attacker').map(r => { const x = { ...r, src: r.src.replace(/_crit$/, '') }; x.src = parentSrc(x); return x; });
+  vSrc.forEach(r => used.add(r.src));
   const mitBySrc = spread(vSrc, [...evSrcMap.values()], ['mitigator', 'attacker', 'src'], ['mitigator', 'attacker', 'src'], 'mitigation_by_attacker_source', { weightBins: wTaken, coarseKeys: ['mitigator', 'attacker'] });
   const mitDtRaw = spread(vType, mitRows, ['mitigator', 'attacker', 'cat'], ['mitigator', 'attacker', 'cat', 'dtype'], 'mitigation_by_damage_type', { weightBins: wTaken, coarseKeys: ['mitigator', 'attacker'] });
   const mitDt = new Map();
@@ -418,6 +454,25 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}) {
     heal_received_observed: Object.fromEntries(Object.entries(healRecv).map(([k, v]) => [k, v.map(round1)])),
   };
   for (const grp of Object.values(series)) for (const per of Object.values(grp)) if (per && typeof per === 'object' && !Array.isArray(per)) for (const k of Object.keys(per)) for (const part of k.split('|')) if (!/^\d{15,}$/.test(part)) used.add(part);
+  // -------------------------------------------------- shots between heroes (distance + falloff)
+  // [t s, attacker #, victim #, distance m, health lost, lost to falloff, citadel type, source #]
+  const pIdx = new Map(raw.players.map((p, i) => [p.sid, i]));
+  const shotSrc = [], shotSrcIdx = new Map();
+  const shots = [];
+  for (const d of raw.damage) {
+    if (d.tick > endTick || !d.att || !d.vic || d.att === d.vic || d.dist == null) continue;
+    if (!shotSrcIdx.has(d.src)) { shotSrcIdx.set(d.src, shotSrc.length); shotSrc.push(d.src); }
+    const eff = d.eff > 0 && d.eff < 1 ? d.eff : 1;
+    shots.push([round1(d.tick / tr), pIdx.get(d.att), pIdx.get(d.vic), round1(d.dist * 0.0254), d.hl ?? d.dmg, round1(d.pre / eff - d.pre), d.ctype, shotSrcIdx.get(d.src)]);
+  }
+  const weapons = {};
+  for (const p of raw.players) {
+    const n = {}; for (const s of shots) if (s[1] === pIdx.get(p.sid) && /weapon/.test(shotSrc[s[7]])) n[shotSrc[s[7]]] = (n[shotSrc[s[7]]] || 0) + 1;
+    const w = Object.entries(n).sort((a, b) => b[1] - a[1])[0]?.[0];
+    const f = w && G.abilities[w]?.falloff;
+    if (f) weapons[p.sid] = { weapon: w, start_m: round1(f.start * 0.0254), end_m: round1(f.end * 0.0254), end_scale: f.end_scale };
+  }
+  shotSrc.forEach(s => used.add(s));
   const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
   return {
     match: {
@@ -428,7 +483,8 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}) {
     },
     players: raw.players.map(p => ({ sid: p.sid, name: p.name, hero_id: p.hero_id, hero: G.heroes[String(p.hero_id)]?.name || String(p.hero_id), team: p.team, lane: null })),
     cumulative, health: raw.health, series, items, kills, stacks, rounds, hotel, gold_sources: gold, final,
-    quality: { ...quality, resist_model: 'browser catalog model (hero base + owned items + active buffs/shreds)' },
+    shots: { src: shotSrc, rows: shots, weapons },
+    quality: { ...quality, resist_model: 'per-hit measured reduction (pre - landed) placed in Valve cells; item shares from catalog model (hero base + owned items + active buffs/shreds)' },
     names: [...used].filter(Boolean).sort(),
   };
 }

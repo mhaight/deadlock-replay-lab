@@ -51,6 +51,13 @@ export async function extractReplay(stream, { size, gamedata, onProgress, signal
   let nextSample = 0, nextHealth = 0, nextItems = 0; // tick schedules (some ticks carry no packet)
 
   const sidOfIdx = idx => (idx == null || idx < 0 ? null : pawnIdx.get(idx) ?? null);
+  // World position of an entity: cell * 512 + offset - 32768 (game units, 1 unit = 1 inch).
+  const ORG = 'CBodyComponent.m_skeletonInstance.m_vecOrigin.';
+  function worldPos(e) {
+    if (!e || !e.hasField(ORG + 'm_cellX')) return null;
+    const g = k => e.getField(ORG + k);
+    return [g('m_cellX') * 512 + g('m_vecX') - 32768, g('m_cellY') * 512 + g('m_vecY') - 32768, g('m_cellZ') * 512 + g('m_vecZ') - 32768];
+  }
 
   function refreshPlayers(demo) {
     for (const c of demo.getEntitiesByClassName('CCitadelPlayerController')) {
@@ -79,17 +86,30 @@ export async function extractReplay(stream, { size, gamedata, onProgress, signal
     const t = dp.tick;
     if (mp.is(MT.CITADEL_USER_MESSAGE_DAMAGE)) {
       const d = mp.data;
+      const att = sidOfIdx(d.entindexAttacker), vic = sidOfIdx(d.entindexVictim);
+      // Shot distance: attacker's position now to the hit point (only for hero-involved hits).
+      let dist = null;
+      if ((att || vic) && d.origin) {
+        let a = null;
+        try { a = worldPos(parser.getDemo().getEntity(d.entindexAttacker)); } catch { a = null; }
+        if (a) dist = Math.round(Math.hypot(a[0] - d.origin.x, a[1] - d.origin.y, a[2] - d.origin.z));
+      }
       raw.damage.push({
         tick: t,
-        att: sidOfIdx(d.entindexAttacker),
-        vic: sidOfIdx(d.entindexVictim),
+        att,
+        vic,
         dmg: d.damage || 0,
-        pre: d.preDamage || 0,
+        // Valve's own damage totals count health actually lost (no overkill on killing blows)
+        hl: d.healthLost ?? d.damage ?? 0,
+        pre: d.preDamage || 0,     // before the victim's resists, after falloff and crits
         abs: d.damageAbsorbed || 0,
+        eff: d.effectiveness ?? 1, // falloff multiplier already applied to pre
+        flags: d.flags != null ? String(d.flags) : '0',
         ctype: d.citadelType ?? 0,
         src: abilityName(d.abilityId) || 'unknown_source',
         crit: d.critDamage || 0,
         hp: d.victimHealthNew,
+        dist,
       });
     } else if (mp.is(MT.CITADEL_USER_MESSAGE_HERO_KILLED)) {
       const d = mp.data;

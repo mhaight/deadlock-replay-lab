@@ -1007,6 +1007,65 @@ function hotelPanel(m) {
     return { sub: "Each bar is one stay in the Baroness Hotel, from check-in to exit. Escaping before check-out time avoids the late fee.", body, noZoomHint: true };
   });
 }
+/* Shot distance: hero damage by distance between shooter and hit point, with what falloff took away. */
+function shotPanel(m) {
+  const sh = m.shots; if (!sh || !sh.rows.length) return null;
+  S.shot ||= { dir: "dealt", type: "bullet" };
+  return livePanel("dmg:shots", `Damage by distance — ${S.players[S.focus]?.hero || ""}`, { wide: true, modes: false }, () => {
+    const me = m.players.findIndex(p => p.sid === S.focus), w = roundWin();
+    const rows = sh.rows.filter(r => (S.shot.dir === "dealt" ? r[1] === me : r[2] === me) && (S.shot.type === "all" || r[6] === 1) && (!w || (r[0] >= w[0] && r[0] < w[1])));
+    const BAND = 2, maxD = Math.max(40, Math.min(80, Math.ceil(Math.max(0, ...rows.map(r => r[3])) / BAND) * BAND));
+    const nb = maxD / BAND, land = new Array(nb).fill(0), lost = new Array(nb).fill(0), hits = new Array(nb).fill(0);
+    for (const r of rows) { const i = Math.min(nb - 1, Math.floor(r[3] / BAND)); land[i] += r[4]; lost[i] += r[5]; hits[i]++; }
+    const wpn = S.shot.dir === "dealt" ? m.shots.weapons?.[S.focus] : null;
+    const totL = land.reduce((a, b) => a + b, 0), totF = lost.reduce((a, b) => a + b, 0);
+    const sorted = rows.map(r => [r[3], r[4]]).sort((a, b) => a[0] - b[0]); let acc = 0, med = null;
+    for (const [d, v] of sorted) { acc += v; if (acc >= totL / 2) { med = d; break; } }
+    const beyond = wpn ? rows.filter(r => r[3] > wpn.start_m).reduce((a, r) => a + r[4], 0) : null;
+    const ctl = h("div", { class: "pctl", style: "margin-bottom:10px" },
+      h("div", { class: "seg", role: "group", "aria-label": "Direction" },
+        h("button", { "aria-pressed": String(S.shot.dir === "dealt"), onclick: () => { S.shot.dir = "dealt"; renderMatch(); } }, "Damage dealt"),
+        h("button", { "aria-pressed": String(S.shot.dir === "taken"), onclick: () => { S.shot.dir = "taken"; renderMatch(); } }, "Damage taken")),
+      h("div", { class: "seg", role: "group", "aria-label": "Damage type" },
+        h("button", { "aria-pressed": String(S.shot.type === "bullet"), onclick: () => { S.shot.type = "bullet"; renderMatch(); } }, "Bullets"),
+        h("button", { "aria-pressed": String(S.shot.type === "all"), onclick: () => { S.shot.type = "all"; renderMatch(); } }, "All damage")));
+    const chips = h("div", { class: "chips" },
+      h("div", {}, h("b", {}, med == null ? "—" : `${med.toFixed(0)} m`), "Median distance (by damage)"),
+      h("div", {}, h("b", {}, fmtFull(totF)), S.shot.dir === "dealt" ? "Lost to falloff" : "Enemies lost to falloff"),
+      h("div", {}, h("b", {}, totL + totF ? `${Math.round(100 * totF / (totL + totF))}%` : "—"), "Share lost to falloff"),
+      wpn ? h("div", {}, h("b", {}, totL ? `${Math.round(100 * beyond / totL)}%` : "—"), `Landed beyond ${wpn.start_m.toFixed(0)} m`) : h("div", {}, h("b", {}, String(rows.length)), "Hits"));
+    const W = 900, H = 240, L = 48, R = 12, T = 10, B = 26, pw = W - L - R, ph = H - T - B;
+    const top = Math.max(1, ...land.map((v, i) => v + lost[i])), bw = pw / nb;
+    const x = d => L + d / maxD * pw, y = v => T + ph - v / top * ph;
+    const cLand = S.shot.type === "bullet" ? typeColor("Bullet") : css("--brass"), cLost = css("--axis");
+    let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Damage by distance">`;
+    for (let k = 0; k <= 4; k++) { const v = top * k / 4, yy = y(v); svg += `<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="${css("--grid")}"/><text x="${L - 6}" y="${yy + 4}" text-anchor="end" font-size="11" fill="${css("--ink-2")}">${fmt(v)}</text>`; }
+    for (let i = 0; i < nb; i++) {
+      const x0 = L + i * bw + 1, ww = Math.max(1, bw - 2);
+      svg += `<g data-i="${i}"><rect x="${x0}" y="${T}" width="${ww}" height="${ph}" fill="transparent"/>`;
+      if (land[i]) svg += `<rect x="${x0}" y="${y(land[i])}" width="${ww}" height="${y(0) - y(land[i])}" fill="${cLand}"/>`;
+      if (lost[i]) svg += `<rect x="${x0}" y="${y(land[i] + lost[i])}" width="${ww}" height="${y(land[i]) - y(land[i] + lost[i])}" fill="none" stroke="${cLost}" stroke-dasharray="3 2"/>`;
+      svg += `</g>`;
+    }
+    for (let d = 0; d <= maxD; d += 10) svg += `<text x="${x(d)}" y="${H - 8}" text-anchor="middle" font-size="11" fill="${css("--ink-2")}">${d} m</text>`;
+    if (wpn) for (const [d, l] of [[wpn.start_m, "Falloff starts"], [wpn.end_m, `${Math.round(wpn.end_scale * 100)}% damage`]]) if (d <= maxD)
+      svg += `<line x1="${x(d)}" x2="${x(d)}" y1="${T}" y2="${T + ph}" stroke="${css("--ink")}" stroke-dasharray="4 3"/><text x="${x(d) + 4}" y="${T + 12}" font-size="11" fill="${css("--ink")}">${l} (${d.toFixed(0)} m)</text>`;
+    svg += `</svg>`;
+    const chart = h("div", { class: "shot-chart" }); chart.innerHTML = svg;
+    chart.addEventListener("mousemove", e => {
+      const g = e.target.closest("g[data-i]"); if (!g) { hideTip(); return; } const i = +g.dataset.i;
+      showTip(`<div class="th">${i * BAND}–${(i + 1) * BAND} m</div>
+        <div class="row"><span></span><span></span><span>Hits</span><b>${hits[i]}</b></div>
+        <div class="row"><span></span><span></span><span>Landed</span><b>${fmtFull(land[i])}</b></div>
+        <div class="row"><span></span><span></span><span>Lost to falloff</span><b>${fmtFull(lost[i])}</b></div>`, e);
+    });
+    chart.addEventListener("mouseleave", hideTip);
+    const key = h("div", { class: "key" }, h("span", {}, h("i", { style: `background:${cLand}` }), "Landed"), h("span", {}, h("i", { style: `border:1px dashed ${cLost};background:none` }), "Lost to falloff"));
+    const body = h("div", {}, ctl, chips, key, rows.length ? chart : h("div", { class: "empty-chart" }, "No hits in this selection."));
+    const wName = wpn ? (S.assets.abilities[wpn.weapon]?.name || wpn.weapon) : null;
+    return { sub: `Distance from the shooter to where each hit landed, in 2 m bands. ${wName ? `${wName}: full damage to ${wpn.start_m.toFixed(0)} m, down to ${Math.round(wpn.end_scale * 100)}% at ${wpn.end_m.toFixed(0)} m; range items push this out. ` : ""}${S.round ? `Round ${S.round} only.` : "Whole match."}`, body, noZoomHint: true };
+  });
+}
 function renderMatch() {
   hideTip();
   const m = S.match, meta = m.match;
@@ -1064,6 +1123,7 @@ function renderMatch() {
   if (S.tab === "damage") {
     add(breakdownPanel(`Damage dealt by type — ${fp.hero}`, "Hero damage by damage type.", "dealt_by_type", { colorFor: typeColor, events: ev }));
     add(breakdownPanel(`Damage dealt by ability / item — ${fp.hero}`, "Hover a legend entry for the item or ability description.", "dealt_by_source", { events: ev }));
+    add(shotPanel(m));
     add(breakdownPanel(`Damage dealt to each enemy — ${fp.hero}`, "", "dealt_to_player", { events: ev }));
     add(breakdownPanel(`Damage to non-heroes by type — ${fp.hero}`, "Troopers, objectives, neutrals, bosses.", "dealt_nonhero_by_type", { colorFor: typeColor }));
     add(breakdownPanel(`Damage taken by type — ${fp.hero}`, "", "taken_by_type", { colorFor: typeColor, events: ev }));
@@ -1179,7 +1239,9 @@ function aboutBody() {
   <ul>
     <li><b>Exact, every tick:</b> net worth, levels, kills, last hits, healing counters, health, items (including when an item was enhanced), and every damage hit with its attacker, ability or item, type and barrier absorbed.</li>
     <li><b>Exact, about every 3 minutes:</b> Valve's own post-match tables stored inside the replay. These cover mitigation by type and by the attacker's ability or item, healing by source, healing prevented by anti-heal items, and crowd control.</li>
-    <li><b>Estimated:</b> how much each hit was mitigated, from each player's resists at that moment (hero base, owned items, active buffs and shreds) and the barrier absorbed on each hit.</li>
+    <li><b>Exact, every hit:</b> shot distance (from the shooter's position to where the hit landed) and how much damage falloff took (each hit records its falloff multiplier).</li>
+    <li><b>Measured, every hit:</b> how much each hit was mitigated. The replay records each hit's damage before the target's resists and what actually landed, so the difference is placed hit by hit inside Valve's totals for that attacker, ability and interval.</li>
+    <li><b>Estimated:</b> which of the target's items or buffs provided the resist. Valve doesn't record this, so it is split by each source's listed resist (hero base, owned items, active buffs such as Fury Trance or Discord). Resist the model can't name shows as unattributed.</li>
   </ul>
   <p>Charts marked <span class="badge">10 s timing estimated</span> use Valve's totals, which are exact for each reporting interval. They are split into 10-second points in proportion to the matching hits, debuff uptime or observed healing in each window. Totals are right; timing inside an interval is the best estimate the replay allows.</p>
   ${rows ? `<table class="stats"><tr><th>Series</th><th>Valve total</th><th>Timed by matching hits</th><th>Timed by same players</th><th>Timed by related activity</th><th>Spread evenly</th></tr>${rows}</table>` : ""}
