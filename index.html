@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- This page can only load its own files. It cannot send your replays or stats anywhere. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Deadlock Replay Lab</title>
+<meta name="description" content="Open-source Deadlock replay analyzer. Your replays are processed in your browser and never uploaded.">
+<link rel="icon" href="data/icons/hero_69_sm.webp">
+<link rel="stylesheet" href="css/app.css">
+<script type="module" src="js/app.js"></script>
+</head>
+<body>
+<aside id="side" aria-label="Your matches">
+  <header class="brand">
+    <h1>Deadlock Replay Lab</h1>
+    <p class="local-badge" title="The replay is read and analyzed by this page in your browser. Nothing is uploaded; there is no server.">Analyzed on your device. Nothing is uploaded.</p>
+  </header>
+  <div id="drop" tabindex="-1">
+    <p>Drop <b>.dem</b> replays here</p>
+    <div class="drop-actions">
+      <button class="primary" id="pick" type="button">Choose replays</button>
+      <button id="folderBtn" type="button" hidden>Open replays folder</button>
+    </div>
+    <input type="file" id="file" accept=".dem" multiple hidden>
+  </div>
+  <div id="queue" aria-live="polite"></div>
+  <nav id="lib" aria-label="Saved matches"></nav>
+  <footer class="side-foot">
+    <button class="link" id="aboutBtn" type="button">How it works</button>
+    <button class="link danger" id="wipeBtn" type="button">Delete all my data</button>
+  </footer>
+</aside>
+<main id="main"><div id="empty"></div></main>
+
+<div id="loading" hidden role="dialog" aria-modal="true" aria-labelledby="ld-title">
+  <div class="ld-card">
+    <div class="ld-dial" aria-hidden="true"><svg viewBox="0 0 220 120"></svg></div>
+    <h2 id="ld-title">Checking in your replay</h2>
+    <p class="ld-file"></p>
+    <ol class="ld-floors"></ol>
+    <div class="ld-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+    <p class="ld-meta"><span class="ld-elapsed"></span><span class="ld-queue"></span></p>
+    <p class="ld-privacy">Your replay is read by this page on your computer. It is never uploaded.</p>
+    <button id="ld-cancel" type="button">Cancel</button>
+  </div>
+</div>
+
+<dialog id="meDlg" aria-labelledby="me-title">
+  <h2 id="me-title">Which player are you?</h2>
+  <p>Pick yourself once so wins, losses and your hero show in your list. This is saved in this browser only.</p>
+  <div id="meList"></div>
+  <div class="dlg-actions"><button id="meSkip" type="button" class="link">Skip for now</button></div>
+</dialog>
+
+<dialog id="folderDlg" aria-labelledby="fd-title">
+  <h2 id="fd-title">Replays in your folder</h2>
+  <p id="fdPath" class="muted"></p>
+  <div id="fdList"></div>
+  <div class="dlg-actions">
+    <button id="fdClose" type="button" class="link">Close</button>
+    <button id="fdSel" type="button">Analyze selected</button>
+    <button id="fdNew" type="button" class="primary">Analyze all new</button>
+  </div>
+</dialog>
+
+<div id="tip"></div><div id="tip2"></div>
+<noscript><p class="noscript">Deadlock Replay Lab needs JavaScript to read replays in your browser.</p></noscript>
+</body>
+</html>
