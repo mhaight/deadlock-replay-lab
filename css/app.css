@@ -215,7 +215,14 @@ svg.chart text { fill: var(--ink-2); font-size: 11px; font-family: "Jost", syste
 #tip .row img { width: 18px; height: 18px; border-radius: 3px; }
 #tip .row b { font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ink); }
 #tip .desc, #tip2 .desc { display: grid; grid-template-columns: 48px 1fr; gap: 10px; }
-#tip .desc img, #tip2 .desc img { width: 48px; height: 48px; border-radius: var(--radius); }
+/* Only the card's own icon is 48px. It sits at the top of its grid cell: a stretched .eico would carry
+   the enhanced overlay down the whole tooltip. */
+#tip .desc > img, #tip2 .desc > img, #tip .desc > .eico img, #tip2 .desc > .eico img { width: 48px; height: 48px; border-radius: var(--radius); }
+#tip .desc > img, #tip2 .desc > img, #tip .desc > .eico, #tip2 .desc > .eico { align-self: start; }
+#tip .desc > .eico, #tip2 .desc > .eico { border-radius: var(--radius); }
+/* small enhanced arrows inside text keep their size inside tooltips */
+#tip .enh-tag img, #tip2 .enh-tag img { width: 9px; height: 12px; border-radius: 0; }
+#tip .istats .ln .eb img, #tip2 .istats .ln .eb img { width: 8px; height: 11px; border-radius: 0; }
 #tip .desc .k, #tip2 .desc .k { color: var(--ink-2); font-size: 12px; }
 #tip .pinhint { font-size: 12px; color: var(--ink-2); border-top: 1px solid var(--grid); margin-top: 6px; padding-top: 4px; }
 #tip .row[data-k] { cursor: default; border-radius: 2px; }
