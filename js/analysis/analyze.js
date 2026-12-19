@@ -308,6 +308,24 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}, debug = null) {
   const nest2 = (obj, a, b) => ((obj[a] ||= {})[b] ||= zeros(nb));
   const mitRows = []; // {mitigator, attacker, src, iv, bin, cat, w, item, dtype}
   const shredCounted = new Map(); // 'victim|caster|ability' -> per-bin shred Valve counts as mitigated (estimate)
+  // Shiv's Bloodletting holds back part of each hit and lands it later as its own hits
+  // (citadel_ability_shiv_defer_damage, credited to the original attacker). That held-back part shows up as
+  // pre - landed on the original hit but Valve doesn't count it as mitigated, so it comes off the weight.
+  // Share held back per victim and Valve interval = deferred landed / (deferred + direct landed), measured
+  // from the replay (no listed value needed). On 2 Shiv matches this takes his cells from 74% to 24% off.
+  const DEFER_SRC = /^citadel_ability_shiv_defer_damage/;
+  const deferQ = new Map(); // 'victim|iv' -> share of each hit held back
+  {
+    const acc = new Map();
+    for (const d of raw.damage) {
+      if (!d.vic || d.att === d.vic || d.tick > endTick) continue;
+      const k = `${d.vic}|${ivOf(d.tick / tr)}`;
+      let a = acc.get(k); if (!a) acc.set(k, a = [0, 0]);
+      a[DEFER_SRC.test(d.src || '') ? 0 : 1] += d.dmg;
+    }
+    for (const [k, [def, direct]] of acc) if (def > 0) deferQ.set(k, Math.min(0.9, def / (def + direct)));
+  }
+  if (debug) debug.deferQ = deferQ;
   raw.damage.forEach((d, di) => {
     if (d.tick > endTick) return;
     const sec = d.tick / tr, b = bOf(sec);
@@ -344,7 +362,8 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}, debug = null) {
         const { r, parts } = resistAt(vic, kind, d.tick, d.hp);
         // Weight = what this hit actually lost to the victim (pre - landed - barrier), plus what enemy resist
         // shred let through, which Valve also counts as mitigated (see shredAt). The weights only place Valve's
-        // exact cell totals in time; against Valve's cells they are 17.5% off per cell (24% without shred).
+        // exact cell totals in time; against Valve's cells they are 13% off per cell (24% without shred and Shiv's
+        // deferral).
         // NPC hits carry a trooper-vs-hero reduction Valve doesn't count, so they use the resist model.
         // A small landed share keeps every hit of a Valve cell eligible.
         let m;
@@ -355,7 +374,9 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}, debug = null) {
             const v = d.pre * x.f; shred += v;
             const k = `${vic}|${x.c}|${x.ab}`; let a = shredCounted.get(k); if (!a) shredCounted.set(k, a = zeros(nb)); a[b] += v;
           }
-          m = (measured > 0.5 ? measured : 0) + shred + 0.002 * post;
+          const q = DEFER_SRC.test(src || '') ? 0 : deferQ.get(`${vic}|${iv}`) || 0;
+          const held = q ? dmg * q / (1 - q) : 0;
+          m = (measured - held > 0.5 ? measured - held : 0) + shred + 0.002 * post;
         } else {
           m = (r > 0 && post > 0 ? post * r / (1 - r) : 0) + 0.02 * post;
         }
@@ -620,7 +641,7 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}, debug = null) {
     players: raw.players.map(p => ({ sid: p.sid, name: p.name, hero_id: p.hero_id, hero: G.heroes[String(p.hero_id)]?.name || String(p.hero_id), team: p.team, lane: null })),
     cumulative, health: raw.health, series, items, kills, stacks, rounds, hotel, gold_sources: gold, final,
     shots: { src: shotSrc, rows: shots, weapons },
-    quality: { ...quality, resist_model: 'per-hit measured reduction (pre - landed) plus enemy resist shred at listed values, placed in Valve cells; item shares from catalog model (hero base + owned items + active buffs/shreds)' },
+    quality: { ...quality, resist_model: 'per-hit measured reduction (pre - landed) plus enemy resist shred at listed values, minus damage Shiv\'s Bloodletting deferred, placed in Valve cells; item shares from catalog model (hero base + owned items + active buffs/shreds)' },
     names: [...used].filter(Boolean).sort(),
   };
 }
