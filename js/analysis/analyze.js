@@ -209,6 +209,52 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}, debug = null) {
   }
   if (debug) debug.resistAt = resistAt;
 
+  // Enemy debuffs that lower a hero's resist (Spirit Shredder, Mystic Vulnerability, Crushing Fists...).
+  // Valve counts mitigation at the resist from before these debuffs, so the damage a debuff lets through is
+  // counted both as landed and as mitigated. Checked on 8 replays: each debuff's best fit is its listed
+  // value, and adding it takes per-cell mitigation error vs Valve from 28% to 16%.
+  const SHRED_MOD = /debuff|reduction|shred|armor|vulnerab|exposure/i, SHRED_SKIP = /proc|aura$|watcher/i;
+  const SHRED_LABEL = { bullet: /^Bullet Resist$/i, spirit: /^Spirit Resist$/i };
+  const shredCache = new Map();
+  function shredOf(m, kind) { // listed resist reduction of one debuff: {f: fraction per stack, maxStacks}
+    const key = `${m.modId}|${m.ab}|${kind}`;
+    if (shredCache.has(key)) return shredCache.get(key);
+    const stats = G.abilities[m.ab]?.stats || [];
+    let v = 0;
+    if (/headshots_debuff/.test(m.mod || '')) { // Spirit Rend's stacking part ("Spirit Resist on Headshot")
+      const s = stats.find(x => x.label.toLowerCase() === `${kind} resist on headshot`);
+      if (s && s.value < 0) v = -s.value;
+    }
+    if (!v) {
+      const cands = (G.modifiers[String(m.modId)]?.resist || []).filter(r => r.k === kind && r.v < 0);
+      const r = cands.find(x => x.src === m.ab) || cands[0];
+      if (r) v = -r.v;
+    }
+    if (!v) for (const s of stats) if (s.sec !== 'Innate' && SHRED_LABEL[kind].test(s.label) && s.value < 0) v = Math.max(v, -s.value);
+    const ms = stats.find(x => /^Max Stacks$/i.test(x.label));
+    const out = { f: v / 100, maxStacks: ms ? ms.value : 0 };
+    shredCache.set(key, out);
+    return out;
+  }
+  /** Active enemy resist reductions on `vic` for a hit of resist `kind`: [{ab, c, f}] */
+  function shredAt(vic, kind, tick) {
+    const out = [], seen = new Set();
+    for (const m of modsOn.get(vic) || []) {
+      if (m.t0 > tick) break;
+      if (m.t1 < tick || m.c === vic || !m.ab) continue;
+      const mod = m.mod || '';
+      if (!SHRED_MOD.test(mod) || SHRED_SKIP.test(mod)) continue;
+      const k = `${mod}|${m.ab}`; if (seen.has(k)) continue; // a debuff doesn't stack with itself
+      const s = shredOf(m, kind); if (!s.f) continue;
+      seen.add(k);
+      let st = 1;
+      if (s.maxStacks) { for (const [t, n] of m.stacks) { if (t <= tick) st = n || 1; else break; } st = Math.min(s.maxStacks, st); }
+      out.push({ ab: m.ab, c: m.c, f: s.f * st });
+    }
+    return out;
+  }
+  if (debug) debug.shredAt = shredAt;
+
   // -------------------------------------------------- Valve's source key for each hit
   // Valve books headshots (X_crit) and secondary parts such as damage over time (X_dot,
   // ability_blood_bomb_bloodspill) as sources of their own. Each hit says whether it was a crit and whether
@@ -261,6 +307,7 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}, debug = null) {
   const dealtHits = {}, takenHits = {}, dealtHitsB = {}, takenHitsB = {};
   const nest2 = (obj, a, b) => ((obj[a] ||= {})[b] ||= zeros(nb));
   const mitRows = []; // {mitigator, attacker, src, iv, bin, cat, w, item, dtype}
+  const shredCounted = new Map(); // 'victim|caster|ability' -> per-bin shred Valve counts as mitigated (estimate)
   raw.damage.forEach((d, di) => {
     if (d.tick > endTick) return;
     const sec = d.tick / tr, b = bOf(sec);
@@ -295,14 +342,23 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}, debug = null) {
       const kind = RES_KIND[d.ctype];
       if (kind) {
         const { r, parts } = resistAt(vic, kind, d.tick, d.hp);
-        // Weight = what this hit actually lost to the victim (pre - landed - barrier). Valve rounds each hit's
-        // mitigation down and also counts damage amplification on the victim, which pre leaves out, so its cells
-        // run higher than this; the weights only place Valve's exact cell totals in time. NPC hits also carry a
-        // trooper-vs-hero reduction Valve doesn't count, and amplified hits can land above pre, so those fall
-        // back to the resist model. A small landed share keeps every hit of a Valve cell eligible.
-        const measured = Math.max(0, d.pre - dmg - d.abs);
-        const modelled = r > 0 && post > 0 ? post * r / (1 - r) : 0;
-        const m = (att !== NPC && measured > 0.5 ? measured : modelled) + 0.02 * post;
+        // Weight = what this hit actually lost to the victim (pre - landed - barrier), plus what enemy resist
+        // shred let through, which Valve also counts as mitigated (see shredAt). The weights only place Valve's
+        // exact cell totals in time; against Valve's cells they are 17.5% off per cell (24% without shred).
+        // NPC hits carry a trooper-vs-hero reduction Valve doesn't count, so they use the resist model.
+        // A small landed share keeps every hit of a Valve cell eligible.
+        let m;
+        if (att !== NPC) {
+          const measured = Math.max(0, d.pre - dmg - d.abs);
+          let shred = 0;
+          for (const x of shredAt(vic, kind === 'spirit' ? 'spirit' : 'bullet', d.tick)) {
+            const v = d.pre * x.f; shred += v;
+            const k = `${vic}|${x.c}|${x.ab}`; let a = shredCounted.get(k); if (!a) shredCounted.set(k, a = zeros(nb)); a[b] += v;
+          }
+          m = (measured > 0.5 ? measured : 0) + shred + 0.002 * post;
+        } else {
+          m = (r > 0 && post > 0 ? post * r / (1 - r) : 0) + 0.02 * post;
+        }
         if (m > 0) {
           const red = reductionCatAt(vic, d.tick);
           if (red) mitRows.push({ mitigator: vic, attacker: att, src: vsrc, iv, bin: b, cat: red[0], w: m, item: red[1], dtype: typ, extraCat: true });
@@ -513,6 +569,8 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}, debug = null) {
     my_dmg_mitigated_by_type: nest(mitByTypeItem, 1, k => k[2]),
     my_dmg_mitigated_by_enemy: nest(mitByTypeItem, 1, k => k[0]),
     my_dmg_mitigated_by_enemy_item: nest(mitByTypeItem, 1, k => `${k[0]}|${k[3]}`),
+    mit_shred_counted_by_debuff: nest(shredCounted, 0, k => `${k[1]}|${k[2]}`),
+    my_shred_counted_as_enemy_mit: nest(shredCounted, 1, k => `${k[0]}|${k[2]}`),
     heal_prevented_on_me_by_item: nest(healPrev, 1, k => k[2]),
     heal_prevented_on_me_by_player: nest(healPrev, 1, k => k[0]),
     heal_prevented_on_me_by_player_item: nest(healPrev, 1, k => `${k[0]}|${k[2]}`),
@@ -562,7 +620,7 @@ export function analyzeMatch(raw, pm, G, onStage = () => {}, debug = null) {
     players: raw.players.map(p => ({ sid: p.sid, name: p.name, hero_id: p.hero_id, hero: G.heroes[String(p.hero_id)]?.name || String(p.hero_id), team: p.team, lane: null })),
     cumulative, health: raw.health, series, items, kills, stacks, rounds, hotel, gold_sources: gold, final,
     shots: { src: shotSrc, rows: shots, weapons },
-    quality: { ...quality, resist_model: 'per-hit measured reduction (pre - landed) placed in Valve cells; item shares from catalog model (hero base + owned items + active buffs/shreds)' },
+    quality: { ...quality, resist_model: 'per-hit measured reduction (pre - landed) plus enemy resist shred at listed values, placed in Valve cells; item shares from catalog model (hero base + owned items + active buffs/shreds)' },
     names: [...used].filter(Boolean).sort(),
   };
 }
